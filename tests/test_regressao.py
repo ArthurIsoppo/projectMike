@@ -14,12 +14,14 @@ mm e em graus podem variar só na última casa decimal mostrada.
 import re
 from dataclasses import replace
 
+import numpy as np
 import pybullet as p
 import pytest
 
 from percepcao.avaliacao import conferir, medir_quadro, resumo_normais
 from percepcao.etapas.filtros import reduzir_voxel
 from percepcao.etapas.normais import estimar_normais
+from percepcao.etapas.primitivas import ajustar
 from percepcao.nuvem import Nuvem
 from percepcao.pipeline import PIPELINE_PADRAO, Etapa, rodar, sem
 from percepcao.simulacao import cenas, trajetoria
@@ -206,12 +208,111 @@ def test_pipeline_sem_outliers(tubos_3vistas):
     assert PIPELINE_PADRAO[0].ligada
 
 
-def test_pipeline_primitivas_ligada(tubos_3vistas):
+# Antes do ajuste existir, este teste ligava a etapa de primitivas e
+# esperava o NotImplementedError. Agora o ajuste existe, então o teste
+# virou dois:
+#   - a mensagem de "etapa não implementada" continua valendo para qualquer
+#     etapa futura: testamos com uma etapa de mentira;
+#   - a etapa de primitivas ligada de verdade (test_pipeline_primitivas_ligada)
+def test_pipeline_etapa_nao_implementada(tubos_3vistas):
     nuvem, _ = tubos_3vistas
-    # Só a etapa de primitivas, ligada (o ajuste ainda não existe)
-    primitivas = replace(PIPELINE_PADRAO[-1], ligada=True)
+
+    def ainda_nao(n):
+        raise NotImplementedError("falta fazer")
+
     with pytest.raises(RuntimeError, match="ainda não foi implementada"):
-        rodar(nuvem, [primitivas], repeticoes=1)
+        rodar(nuvem, [Etapa("futura", ainda_nao)], repeticoes=1)
+
+
+# A etapa de primitivas ligada, na ordem voxel -> outliers -> normais
+# (decidida na Etapa 1 do ponto de operação). Voxel de 2 cm só para o teste
+# ser rápido, com o raio das normais em 3x o voxel (6 cm). Com 2x (4 cm), as
+# normais da parte de baixo do tubo_piso entortam por causa dos vizinhos do
+# piso, e o ajuste acha um 2º cilindro falso ali (~145 pontos, r = 65 mm).
+#
+# Não conferimos contagens exatas de pontos: elas variam um pouco entre
+# máquinas (ver a linha de base). Conferimos o que importa: 1 plano e 3
+# cilindros, cada um pegando um objeto só, com raio a menos de 1% do GT.
+# Os rótulos só são usados aqui, na avaliação: o ajustar não os vê.
+def test_pipeline_primitivas_ligada(tubos_3vistas):
+    nuvem, gt = tubos_3vistas
+    e = {x.nome: x for x in PIPELINE_PADRAO}
+    etapas = [replace(e["voxel"], parametros={"tamanho": 0.02}),
+              e["outliers"],
+              replace(e["normais"], parametros={"raio": 0.06}),
+              replace(e["primitivas"], ligada=True)]
+    final, primitivas, relatorio = rodar(nuvem, etapas, repeticoes=1)
+    assert relatorio[-1]["etapa"] == "primitivas" and relatorio[-1]["ligada"]
+
+    assert sorted(p["tipo"] for p in primitivas) == ["cilindro"] * 3 + ["plano"]
+    por_id = {g["id_pybullet"]: g for g in gt["primitivas"]}
+    achados = set()
+    for p in primitivas:
+        rotulos = final.rotulos[p["_inliers"]]
+        ids, n = np.unique(rotulos, return_counts=True)
+        assert n.max() / n.sum() > 0.99          # pegou um objeto só
+        g = por_id[int(ids[n.argmax()])]
+        assert g["tipo"] == p["tipo"]
+        achados.add(g["nome"])
+        if p["tipo"] == "plano":
+            assert np.dot(p["normal"], g["normal"]) > np.cos(np.radians(0.5))
+            assert abs(p["d"] - g["d"]) < 0.002
+        else:
+            assert np.linalg.norm(p["eixo"]) == pytest.approx(1.0)
+            assert abs(np.dot(p["eixo"], g["eixo"])) > np.cos(np.radians(1))
+            assert p["raio"] == pytest.approx(g["raio"], rel=0.01)
+    assert achados == {"piso", "pilar", "tubo_piso", "tubo_elevado"}
+
+
+# ---------------------------------------------------------------------------
+# ajustar() numa cena inventada: um piso e um cilindro deitado, com
+# normais e origens perfeitas. Sem PyBullet e sem voxel, o ajuste tem que
+# recuperar os números exatos (a menos de arredondamento).
+# ---------------------------------------------------------------------------
+def cena_inventada(semente=0):
+    rng = np.random.default_rng(semente)
+    # piso z = 0, 2 m x 2 m
+    piso = np.column_stack([rng.uniform(-1, 1, (4000, 2)), np.zeros(4000)])
+    n_piso = np.tile([0.0, 0.0, 1.0], (4000, 1))
+    # cilindro r = 0,1, eixo x, centro (0, 0, 0,5), comprimento 1 m;
+    # só a metade de cima (a que uma câmera no alto veria)
+    ang = rng.uniform(0, np.pi, 3000)
+    x = rng.uniform(-0.5, 0.5, 3000)
+    radial = np.column_stack([np.zeros(3000), np.cos(ang), np.sin(ang)])
+    cil = np.array([0.0, 0.0, 0.5]) + 0.1 * radial + np.outer(x, [1, 0, 0])
+    pontos = np.vstack([piso, cil])
+    return Nuvem(pontos=pontos, rotulos=np.repeat([0, 1], [4000, 3000]),
+                 normais=np.vstack([n_piso, radial]),
+                 origens=np.tile([0.0, 0.0, 3.0], (len(pontos), 1)))
+
+
+def test_ajustar_cena_inventada():
+    prims = ajustar(cena_inventada(), semente=0)
+    assert [p["tipo"] for p in prims] == ["plano", "cilindro"]
+    plano, cil = prims
+    assert plano["normal"] == pytest.approx([0, 0, 1], abs=1e-9)
+    assert plano["d"] == pytest.approx(0, abs=1e-9)
+    assert len(plano["_inliers"]) == 4000
+    assert cil["raio"] == pytest.approx(0.1, abs=1e-6)
+    assert cil["eixo"] == pytest.approx([1, 0, 0], abs=1e-6)
+    assert cil["centro"] == pytest.approx([0, 0, 0.5], abs=0.01)
+    assert cil["altura"] == pytest.approx(1.0, abs=0.01)
+    assert len(cil["_inliers"]) == 3000
+
+
+def test_ajustar_mesma_semente_mesmo_resultado():
+    nuvem = cena_inventada()
+    a, b = ajustar(nuvem, semente=7), ajustar(nuvem, semente=7)
+    for pa, pb in zip(a, b):
+        assert np.array_equal(pa["_inliers"], pb["_inliers"])
+        assert {k: v for k, v in pa.items() if k != "_inliers"} == \
+               {k: v for k, v in pb.items() if k != "_inliers"}
+
+
+def test_ajustar_sem_normais():
+    nuvem = replace(cena_inventada(), normais=None)
+    with pytest.raises(ValueError, match="precisa das normais"):
+        ajustar(nuvem)
 
 
 def test_pipeline_filtro_que_nao_devolve_nuvem(tubos_3vistas):
@@ -219,3 +320,4 @@ def test_pipeline_filtro_que_nao_devolve_nuvem(tubos_3vistas):
     errada = Etapa("errada", lambda n: [n])      # devolve lista, não Nuvem
     with pytest.raises(TypeError, match="tem que devolver uma Nuvem"):
         rodar(nuvem, [errada], repeticoes=1)
+

@@ -3,7 +3,11 @@ Pipeline integrado: encadeia as etapas, sempre de Nuvem em Nuvem (ver o
 combinado em percepcao/nuvem.py), e mede cada uma.
 
     outliers -> voxel -> normais -> primitivas
-    (filtros)  (filtros) (normais)  (primitivas, desligada até existir)
+    (filtros)  (filtros) (normais)  (primitivas, desligada por padrão)
+
+A etapa de primitivas existe, mas fica DESLIGADA no PIPELINE_PADRAO: assim
+os números de referência dos testes continuam os mesmos, e quem quer o
+ajuste liga (replace(etapa, ligada=True)). Ela precisa das normais.
 
 Cada etapa é um objeto Etapa (nome, função, parâmetros, ligada?), então
 trocar ou desligar uma etapa é só mexer na lista, sem reescrever o código.
@@ -89,7 +93,11 @@ PIPELINE_PADRAO = [
     Etapa("voxel", reduzir_voxel, {"tamanho": 0.01},
           funcao_tempo=voxel_sem_rotulos),
     Etapa("normais", estimar_normais, {"raio": 0.03}),
-    Etapa("primitivas", ajustar, ligada=False, devolve_primitivas=True),
+    # A semente fixa deixa o ajuste (RANSAC) repetível. O rodar() chama a
+    # etapa várias vezes (aquecimento + repetições), e todas dão o mesmo
+    # resultado.
+    Etapa("primitivas", ajustar, {"semente": 0}, ligada=False,
+          devolve_primitivas=True),
 ]
 
 
@@ -109,8 +117,10 @@ def sem(etapas, *nomes):
 # ---------------------------------------------------------------------------
 # 3. Rodar uma etapa uma vez, conferindo o que ela devolveu
 #
-# O NotImplementedError do ajuste vira uma mensagem que diz o que fazer.
-# Ele aparece já no aquecimento, antes de qualquer medida.
+# Uma etapa ainda não implementada (que levanta NotImplementedError) vira
+# uma mensagem que diz o que fazer. Ela aparece já no aquecimento, antes de
+# qualquer medida. (Foi assim com o ajuste de primitivas, antes de ele
+# existir; continua valendo para as próximas etapas.)
 # ---------------------------------------------------------------------------
 def _executar(etapa, nuvem):
     try:
