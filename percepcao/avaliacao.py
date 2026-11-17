@@ -5,9 +5,7 @@ com a "verdade" da cena simulada.
   conferir:       a projeção está certa? (piso em z = 0, cilindros no raio)
   medir_quadro:   o que a aranha viu do galho em um quadro
   normais:        normais_verdadeiras, erro_normais, resumo_normais
-
-Depois entra aqui também o erro das primitivas (raio e eixo), usando o
-mesmo GT.
+  primitivas:     associar_primitivas, erro_primitivas
 """
 import numpy as np
 
@@ -179,3 +177,150 @@ def resumo_normais(nuvem, gt):
             "sentido_certo_%": float(100 * np.mean(erro["sentido"][sel] < 90)),
         }
     return resumo
+
+
+# ---------------------------------------------------------------------------
+# 5. Erro das primitivas: o modelo estimado contra o do GT
+#
+# Primeiro é preciso saber QUAL estimada corresponde a QUAL do GT (a
+# "associação"); só depois dá para comparar números. Duas formas:
+#
+#   a) pelos rótulos (se vier a nuvem e a estimada tiver "_inliers"): o
+#      objeto do GT é o rótulo da maioria dos pontos que a primitiva
+#      explicou. É o jeito mais direto, e só a AVALIAÇÃO olha os rótulos
+#      (o ajuste não).
+#   b) pela geometria (sem nuvem): para cilindros, a distância do centro
+#      estimado à reta do eixo do GT; para planos, a diferença de "d" (com
+#      as normais parecidas). Serve para primitivas inventadas e para
+#      quando não houver rótulos.
+#
+# Em ambos, um par só vale se o tipo bate, e cada primitiva (do GT e
+# estimada) entra em no máximo um par. Escolhemos os pares do "melhor" para
+# o "pior" (guloso): o par mais convincente é fechado primeiro.
+#   - em a), "melhor" = mais pontos do objeto. Se o ajuste partir um tubo em
+#     dois cilindros, fica o maior, e o outro vira falso positivo.
+#   - em b), "melhor" = menor distância. Um par longe demais (mais longe que
+#     o raio do GT, ou eixos/normais a mais de max_ang graus) não vale: a
+#     estimada vira falso positivo e o GT fica não encontrado.
+#
+# Por que a distância do CENTRO estimado à reta do GT, e não a distância
+# entre as duas retas? Duas retas infinitas podem se cruzar longe dos
+# objetos (o eixo do pilar e o de um tubo inclinado, por exemplo) e dar
+# distância 0 entre objetos diferentes. O centro estimado é um ponto no meio
+# do pedaço que a câmera viu, então ele só fica perto da reta do GT se o
+# cilindro estiver mesmo lá.
+# ---------------------------------------------------------------------------
+def _distancia_a_reta(ponto, centro, eixo):
+    rel = np.asarray(ponto) - np.asarray(centro)
+    eixo = np.asarray(eixo)
+    return float(np.linalg.norm(rel - (rel @ eixo) * eixo))
+
+
+def _angulo_retas(a, b):
+    # arccos(|a · b|): o sinal do eixo (ou da normal) não importa
+    return float(np.degrees(np.arccos(np.clip(abs(np.dot(a, b)), 0.0, 1.0))))
+
+
+def associar_primitivas(estimadas, gt, nuvem=None, max_ang=30.0):
+    gts = gt["primitivas"]
+    candidatos = []          # (custo, i_est, j_gt): menor custo = melhor
+
+    for i, est in enumerate(estimadas):
+        if nuvem is not None and "_inliers" in est:
+            rotulos = nuvem.rotulos[est["_inliers"]]
+            for j, g in enumerate(gts):
+                n = int(np.sum(rotulos == g["id_pybullet"]))
+                if g["tipo"] == est["tipo"] and n > len(rotulos) / 2:
+                    candidatos.append((-n, i, j))       # maioria
+            continue
+
+        for j, g in enumerate(gts):
+            if g["tipo"] != est["tipo"]:
+                continue
+            if est["tipo"] == "cilindro":
+                if _angulo_retas(est["eixo"], g["eixo"]) > max_ang:
+                    continue
+                dist = _distancia_a_reta(est["centro"], g["centro"], g["eixo"])
+                if dist < g["raio"]:
+                    candidatos.append((dist, i, j))
+            else:
+                if _angulo_retas(est["normal"], g["normal"]) > max_ang:
+                    continue
+                d_est = est["d"] if np.dot(est["normal"], g["normal"]) >= 0 \
+                    else -est["d"]
+                candidatos.append((abs(d_est - g["d"]), i, j))
+
+    pares, usadas_est, usadas_gt = {}, set(), set()
+    for _, i, j in sorted(candidatos):
+        if i not in usadas_est and j not in usadas_gt:
+            pares[j] = i
+            usadas_est.add(i)
+            usadas_gt.add(j)
+    falsos = [i for i in range(len(estimadas)) if i not in usadas_est]
+    return pares, falsos
+
+
+# ---------------------------------------------------------------------------
+# 6. Os erros de um par
+#
+# Cilindro (mm e graus; os erros COM SINAL são estimado - GT, então um
+# negativo diz "ficou menor", que é o que o achatamento do voxel faz):
+#   raio_mm, raio_%:  erro de raio, absoluto e relativo ao raio do GT
+#   eixo_graus:       arccos(|e_est · e_gt|), de 0° a 90°
+#   dist_eixo_mm:     distância do centro estimado à reta do eixo do GT.
+#                     Dois eixos paralelos mas deslocados têm eixo_graus = 0;
+#                     só esta medida mostra o deslocamento.
+#   altura_mm:        erro de altura. Atenção: a altura estimada é a do
+#                     trecho VISTO; num tubo visto só em parte (o galho),
+#                     este erro mede o que a câmera não viu, não o ajuste.
+# Plano:
+#   normal_graus:     arccos(|n_est · n_gt|)
+#   d_mm:             erro de d, depois de virar a estimada para o mesmo
+#                     lado da do GT (n e -n descrevem o mesmo plano, desde
+#                     que d troque de sinal junto)
+# ---------------------------------------------------------------------------
+def _erros_par(est, g):
+    if g["tipo"] == "cilindro":
+        return {
+            "raio_mm": 1000 * (est["raio"] - g["raio"]),
+            "raio_%": 100 * (est["raio"] - g["raio"]) / g["raio"],
+            "eixo_graus": _angulo_retas(est["eixo"], g["eixo"]),
+            "dist_eixo_mm": 1000 * _distancia_a_reta(est["centro"], g["centro"],
+                                                     g["eixo"]),
+            "altura_mm": 1000 * (est["altura"] - g["altura"]),
+        }
+    d_est = est["d"] if np.dot(est["normal"], g["normal"]) >= 0 else -est["d"]
+    return {
+        "normal_graus": _angulo_retas(est["normal"], g["normal"]),
+        "d_mm": 1000 * (d_est - g["d"]),
+    }
+
+
+# Erro de cada primitiva do GT, por nome (como o resumo_normais):
+#     {"pilar": {"tipo": "cilindro", "encontrada": True, "raio_mm": ...}, ...}
+# Uma primitiva do GT sem par fica {"tipo": ..., "encontrada": False}.
+#
+# Devolve (por_objeto, falsos_positivos). Os falsos positivos ficam numa
+# lista à parte porque não têm nome no GT: cada um é a primitiva estimada
+# (sem o "_inliers") mais "pontos" (quantos inliers, se houver).
+# "pontos" também aparece nas encontradas, quando a estimada tem _inliers.
+def erro_primitivas(estimadas, gt, nuvem=None, max_ang=30.0):
+    pares, falsos = associar_primitivas(estimadas, gt, nuvem, max_ang)
+
+    def pontos(est):
+        return {"pontos": len(est["_inliers"])} if "_inliers" in est else {}
+
+    por_objeto = {}
+    for j, g in enumerate(gt["primitivas"]):
+        if j not in pares:
+            por_objeto[g["nome"]] = {"tipo": g["tipo"], "encontrada": False}
+            continue
+        est = estimadas[pares[j]]
+        por_objeto[g["nome"]] = {"tipo": g["tipo"], "encontrada": True,
+                                 **_erros_par(est, g), **pontos(est)}
+
+    falsos_positivos = [
+        {**{k: v for k, v in estimadas[i].items() if k != "_inliers"},
+         **pontos(estimadas[i])}
+        for i in falsos]
+    return por_objeto, falsos_positivos

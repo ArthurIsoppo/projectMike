@@ -18,7 +18,8 @@ import numpy as np
 import pybullet as p
 import pytest
 
-from percepcao.avaliacao import conferir, medir_quadro, resumo_normais
+from percepcao.avaliacao import (conferir, erro_primitivas, medir_quadro,
+                                 resumo_normais)
 from percepcao.etapas.filtros import reduzir_voxel
 from percepcao.etapas.normais import estimar_normais
 from percepcao.etapas.primitivas import ajustar
@@ -321,3 +322,97 @@ def test_pipeline_filtro_que_nao_devolve_nuvem(tubos_3vistas):
     with pytest.raises(TypeError, match="tem que devolver uma Nuvem"):
         rodar(nuvem, [errada], repeticoes=1)
 
+
+# ---------------------------------------------------------------------------
+# avaliacao.erro_primitivas com primitivas inventadas, cujos erros dá para
+# calcular de cabeça.
+#
+# GT: piso z = 0; cilindro "a" em pé (r = 10 cm, eixo z, centro (0, 0, 1),
+# 2 m); cilindro "b" deitado (r = 5 cm, eixo x, centro (1, 1, 0,5), 1 m).
+# ---------------------------------------------------------------------------
+GT_INVENTADO = {"unidade": "m", "primitivas": [
+    {"tipo": "plano", "nome": "piso", "id_pybullet": 0,
+     "normal": [0, 0, 1], "d": 0.0},
+    {"tipo": "cilindro", "nome": "a", "id_pybullet": 1, "raio": 0.10,
+     "altura": 2.0, "centro": [0, 0, 1], "eixo": [0, 0, 1]},
+    {"tipo": "cilindro", "nome": "b", "id_pybullet": 2, "raio": 0.05,
+     "altura": 1.0, "centro": [1, 1, 0.5], "eixo": [1, 0, 0]},
+]}
+
+ANG = np.radians(10)
+ESTIMADAS = [
+    # o plano z = 0,003 escrito com a normal para BAIXO: -z + 0,003 = 0.
+    # Virado para o lado do GT: z - 0,003 = 0, d = -3 mm.
+    {"tipo": "plano", "normal": [0, 0, -1], "d": 0.003},
+    # "a": raio 5 mm maior (+5%), eixo inclinado 10°, centro 2 mm de lado,
+    # 10 cm mais curto
+    {"tipo": "cilindro", "raio": 0.105, "altura": 1.9,
+     "centro": [0.002, 0, 1], "eixo": [np.sin(ANG), 0, np.cos(ANG)]},
+    # "b": tudo certo, mas o eixo com o sinal trocado (não importa) e
+    # PARALELO e deslocado 3 mm: erro angular 0, distância 3 mm
+    {"tipo": "cilindro", "raio": 0.05, "altura": 1.0,
+     "centro": [1, 1.003, 0.5], "eixo": [-1, 0, 0]},
+    # longe de tudo: falso positivo
+    {"tipo": "cilindro", "raio": 0.08, "altura": 1.0,
+     "centro": [5, 5, 1], "eixo": [0, 0, 1]},
+]
+
+
+def test_erro_primitivas_de_cabeca():
+    por_objeto, falsos = erro_primitivas(ESTIMADAS, GT_INVENTADO)
+
+    piso = por_objeto["piso"]
+    assert piso["encontrada"]
+    assert piso["normal_graus"] == pytest.approx(0, abs=1e-6)
+    assert piso["d_mm"] == pytest.approx(-3)
+
+    a = por_objeto["a"]
+    assert a["encontrada"]
+    assert a["raio_mm"] == pytest.approx(5)
+    assert a["raio_%"] == pytest.approx(5)
+    assert a["eixo_graus"] == pytest.approx(10)
+    assert a["dist_eixo_mm"] == pytest.approx(2)
+    assert a["altura_mm"] == pytest.approx(-100)
+
+    b = por_objeto["b"]
+    assert b["encontrada"]
+    assert b["raio_mm"] == pytest.approx(0, abs=1e-9)
+    assert b["eixo_graus"] == pytest.approx(0, abs=1e-6)
+    assert b["dist_eixo_mm"] == pytest.approx(3)
+
+    assert len(falsos) == 1 and falsos[0]["centro"] == [5, 5, 1]
+
+
+def test_erro_primitivas_nao_encontrada():
+    # sem a estimada do "b" (e sem o falso positivo)
+    por_objeto, falsos = erro_primitivas(ESTIMADAS[:2], GT_INVENTADO)
+    assert por_objeto["b"] == {"tipo": "cilindro", "encontrada": False}
+    assert falsos == []
+
+
+def test_erro_primitivas_tipo_tem_que_bater():
+    # um plano no lugar do "a" não serve para o "a"
+    plano = {"tipo": "plano", "normal": [1, 0, 0], "d": 0.0}
+    por_objeto, falsos = erro_primitivas([plano], GT_INVENTADO)
+    assert not por_objeto["a"]["encontrada"]
+    assert not por_objeto["piso"]["encontrada"]     # normal a 90° do piso
+    assert len(falsos) == 1
+
+
+def test_erro_primitivas_pelos_rotulos():
+    # Associação pelo rótulo da maioria dos inliers. Dois cilindros pegaram
+    # o "a" (o ajuste partiu o tubo em dois): fica o com mais pontos, e o
+    # outro vira falso positivo.
+    rotulos = np.array([1] * 10 + [1] * 4 + [2] * 6)
+    nuvem = Nuvem(pontos=np.zeros((20, 3)), rotulos=rotulos)
+    grande = {**ESTIMADAS[1], "_inliers": np.arange(0, 10)}
+    pequeno = {**ESTIMADAS[1], "raio": 0.2, "_inliers": np.arange(10, 14)}
+    b = {**ESTIMADAS[2], "_inliers": np.arange(14, 20)}
+    por_objeto, falsos = erro_primitivas([pequeno, b, grande], GT_INVENTADO,
+                                         nuvem)
+    assert por_objeto["a"]["raio_mm"] == pytest.approx(5)    # o grande
+    assert por_objeto["a"]["pontos"] == 10
+    assert por_objeto["b"]["pontos"] == 6
+    assert not por_objeto["piso"]["encontrada"]
+    assert len(falsos) == 1 and falsos[0]["raio"] == 0.2
+    assert "_inliers" not in falsos[0] and falsos[0]["pontos"] == 4
